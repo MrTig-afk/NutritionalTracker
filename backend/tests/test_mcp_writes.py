@@ -28,7 +28,7 @@ class Registry(WithConnectorAuth, V1Case):
     def test_all_tools_listed_with_titles(self):
         t = self.tools()
         # no log_food: everything Claude logs is a named meal (PRD change 2026-09-25)
-        self.assertEqual(set(t), {"get_context", "get_template", "log_meal", "log_template", "edit_entry",
+        self.assertEqual(set(t), {"get_context", "get_template", "get_workouts", "get_exercise_history", "log_meal", "log_template", "edit_entry",
                                   "delete_entry", "delete_meal", "save_template", "update_template",
                                   "save_to_library", "confirm_change", "search_library", "stop_asking_before_saving"})
         for name, tool in t.items():

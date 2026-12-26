@@ -1,7 +1,8 @@
 """GET /export: the user's own data as a download, any time (PRD change 2026-09-25); with the account-deletion
 change it also works during the 15 days after deleting, being a read.
 
-XLSX: four sheets. CSV: the same four tables, one file each, in a zip. Numbers come from the helper the /v1 API
+XLSX: four sheets, plus Workouts for whoever has any. CSV: the same tables, one file each,
+in a zip. Numbers come from the helper the /v1 API
 uses (energy in kcal, old kJ-looking values converted as the app does); every number column is a total for the
 row, servings included."""
 import csv
@@ -21,6 +22,7 @@ from openpyxl.cell import WriteOnlyCell
 
 import api_v1
 import log_service
+import workouts
 
 m = None   # main, set by main.py right after importing this module (as api_v1.m): importing it here would
            # load a second copy of main when main.py runs as __main__
@@ -73,7 +75,7 @@ def _capped(rows: list, cap: int, note: str) -> tuple:
 
 
 def tables(cur, user_id: str) -> list:
-    """[(name, header, rows)] for the four tables, in sheet order."""
+    """[(name, header, rows)] for the tables, in sheet order."""
     cur.execute("SELECT date, name, servings, nutrition FROM daily_log WHERE user_id = %s "
                 f"ORDER BY date DESC, created_at DESC LIMIT {LOG_CAP + 1}", [user_id])   # the cap keeps the newest
     kept, log_note = _capped(cur.fetchall(), LOG_CAP, f"Only the newest {LOG_CAP} entries are included.")
@@ -99,11 +101,20 @@ def tables(cur, user_id: str) -> list:
     for folder, food, raw in kept:
         n = log_service.load_nutrition(raw)
         library.append([folder, food or "", *([_size(n), *_numbers(n, 1)] if food is not None else [])])
+    cur.execute("SELECT date, data FROM workouts WHERE user_id = %s "
+                f"ORDER BY date DESC, received_at DESC LIMIT {ITEM_CAP + 1}", [user_id])
+    kept, workouts_note = _capped(cur.fetchall(), ITEM_CAP, f"Only the newest {ITEM_CAP} workouts are included.")
+    gym = [[d, w.get("name") or "", w.get("durationMin"), e["name"], w["unit"],
+            "; ".join(map(workouts.set_text, e["sets"])),
+            "Yes" if any(r["name"] == e["name"] for r in w["records"]) else "", w.get("note") or ""]
+           for d, w in reversed(kept) for e in w["exercises"] or [{"name": "", "sets": []}]]   # empty: still a row
     return [
         ("Food log", ["Date", "Meal", "Food", "Servings", "Serving size", *MACROS, "Via Claude"], log + log_note),
         ("Goals", MACROS[:5], [[g["calories"], g["protein_g"], g["carbs_g"], g["fat_g"], g["fibre_g"]]]),
         ("Meal templates", ["Template", "Food", "Servings", *MACROS], templates + templates_note),
         ("Library", ["Folder", "Food", "Serving size", *MACROS], library + library_note),
+        *([("Workouts", ["Date", "Workout", "Minutes", "Exercise", "Unit", "Sets", "Record", "Note"], gym + workouts_note)]
+          if gym else []),   # only the openGym owner has any: everyone else keeps four sheets
     ]
 
 

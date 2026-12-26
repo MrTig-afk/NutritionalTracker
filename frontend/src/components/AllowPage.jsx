@@ -138,7 +138,7 @@ export default function AllowPage({ authorizationId, email, online, onDone }) {
           NutriScan account: {email}
         </div>
         <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text2)" }}>Claude will be able to:</div>
-        <div style={{ fontSize: 13, color: "var(--text)" }}>· Read your food log, goals, meal templates and Library, and log foods from your Library</div>
+        <div style={{ fontSize: 13, color: "var(--text)" }}>· Read your food log, goals, meal templates, Library and workouts, and log foods from your Library</div>
         <div style={{ fontSize: 13, color: "var(--text)" }}>· Add, change or delete log entries and log templates, after showing you first and you say yes</div>
         <div style={{ fontSize: 13, color: "var(--text)" }}>· Save foods to your Library (asking first, unless you have told it not to ask)</div>
         <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text2)" }}>It can't:</div>

@@ -45,3 +45,4 @@ social-media/
 # 5) Local study/interview docs — never commit.
 #    (Already covered by the /* default-deny; listed explicitly for clarity.)
 /PROJECT_RUNDOWN.md
+**/.claude/tmp/

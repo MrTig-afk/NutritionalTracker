@@ -29,10 +29,12 @@ from fastapi.responses import JSONResponse
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 
 import log_service
+import workouts
 
 m = None  # the main module; set by main.py right after import
 
-SCOPES = ("log:read", "log:write", "goals:read", "templates:read", "templates:write", "library:append", "library:read")
+SCOPES = ("log:read", "log:write", "goals:read", "templates:read", "templates:write", "library:append", "library:read",
+          "labels:scan")
 TOKEN_PREFIX = "nsk_live_"
 _TOKEN_RE = re.compile(r"^nsk_live_[A-Za-z0-9_-]{43}$")  # secrets.token_urlsafe(32) is 43 chars
 MAX_TOKENS = 10
@@ -375,6 +377,20 @@ def need(*scopes: str, write: bool = False):
     return dep
 
 
+SCAN_PATH, SCAN_CAP = "/v1/scan-label", 5 * 1024 * 1024   # the one /v1 body that is a photo, not JSON
+
+
+def _scan_allowed(request: Request) -> None:
+    """Only the owner's access key may scan here (PRD change 2026-12-26): not an app login, not a connected app.
+    Runs outside abuse_guard, so it reads the IP block itself; resolve_caller blocks an IP that guesses keys."""
+    if m._blocked.get(m._client_ip(request), 0) > time.time():
+        raise Problem(429, "rate_limited", "Too many requests. Try again later.")
+    if not (request.headers.get("authorization") or "").startswith(f"Bearer {TOKEN_PREFIX}"):
+        raise Problem(401, "unauthorized", "Label scanning needs an access key.")
+    budget_gate()
+    _require(resolve_caller(request), "labels:scan")
+
+
 async def v1_middleware(request: Request, call_next):
     """Body cap, JSON-only, and the headers every /v1 answer carries."""
     if not request.url.path.startswith("/v1/"):
@@ -387,17 +403,23 @@ async def v1_middleware(request: Request, call_next):
         return response
     try:
         if request.method in ("POST", "PATCH", "PUT", "DELETE"):
+            scan = request.url.path == SCAN_PATH
+            cap, too_big = (SCAN_CAP, "Photo over 5 MB.") if scan else (m.APP_BODY_CAP, "Body over 64 KB.")
             declared = request.headers.get("content-length")
             if declared is None and request.headers.get("transfer-encoding"):
                 # a chunked body would be read whole before its size is known
                 raise Problem(411, "length_required", "Send a Content-Length header.")
-            if declared and declared.isdigit() and int(declared) > m.APP_BODY_CAP:
-                raise Problem(413, "payload_too_large", "Body over 64 KB.")
+            if declared and declared.isdigit() and int(declared) > cap:
+                raise Problem(413, "payload_too_large", too_big)
+            if scan:   # know the caller before holding megabytes for them
+                await run_in_threadpool(_scan_allowed, request)
             body = await request.body()
-            if len(body) > m.APP_BODY_CAP:
-                raise Problem(413, "payload_too_large", "Body over 64 KB.")
+            if len(body) > cap:
+                raise Problem(413, "payload_too_large", too_big)
             ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
-            if body and ctype != "application/json":
+            if scan and not ctype.startswith("image/"):
+                raise Problem(415, "unsupported_media_type", "Send the photo itself, with its image/... Content-Type.")
+            if body and not scan and ctype != "application/json":
                 raise Problem(415, "unsupported_media_type", "Send JSON with Content-Type: application/json.")
         response = await call_next(request)
     except Problem as p:
@@ -635,6 +657,58 @@ def context(date_: str = Query(alias="date"), include: str = "",
             body["trends"] = {"days": per_day, "average": avg}
         return _capped(body)
     return cached_read(caller, f"context:{day}:{'trends' if 'trends' in include.split(',') else ''}", build)
+
+
+_LABEL_KEYS = {"calories": "calories", "protein_g": "protein", "carbs_g": "carbohydrates", "fat_g": "fat", "fibre_g": "fibre",
+               "sugars_g": "sugars", "sat_fat_g": "saturated_fat", "sodium_mg": "sodium"}
+_LABEL_VALUE = re.compile(r"\d|\b(?:nil|none|trace|traces|zero)\b", re.I)
+REQUIRED_MACROS = ("calories", "protein_g", "carbs_g", "fat_g", "fibre_g")   # as in Macros
+
+
+def _in_unit(value, default: str, to: str) -> str:
+    """The first number of a label value, converted: "less than 100 mg" is "0.1 g" of fat. Words stay as they are."""
+    hit = re.search(log_service._NUM + r"\s*(mg|milligram|mcg|ug|\u00b5g|\u03bcg|microgram|g)?", str(value), re.I)
+    if not hit:
+        return str(value)
+    unit = (hit[2] or default).lower()
+    mg = log_service._parse_num(hit[1]) * (1000 if unit == "g" else 1 if unit in ("mg", "milligram") else 0.001)
+    return f"{mg if to == 'mg' else mg / 1000:.6f} {to}"   # fixed decimals: 5e-05 would read as 5
+
+
+@router.post("/scan-label", openapi_extra={"requestBody": {"required": True, "content": {
+    "image/*": {"schema": {"type": "string", "format": "binary"}}}}})
+async def scan_label(request: Request, x_client_date: Optional[str] = Header(default=None),
+                     caller: Caller = Depends(need("labels:scan", write=True))):
+    """Read a nutrition label from a photo (the request body, at most 5 MB). Needs an access key with the
+    labels:scan scope: an app login gets 401, a key without the scope 403. Shares the app's daily scan limit.
+    Stores nothing: log the food with POST /v1/entries."""
+    m._current_user_id.set(caller.user_id)   # scan_image's queries take the user from here
+    if not m.gemini_client:
+        raise Problem(503, "configuration", "Label scanning is not configured.")
+    m._scan_burst_check(caller.user_id, m._client_ip(request))
+    photo = await request.body()
+    label = await m.scan_image(photo, caller.user_id, "", keep=False,   # counted on the same day as an app scan
+                               client_date=x_client_date or melbourne_today().isoformat())
+    # "N/A" is not a value; "nil" and "trace" are a real zero.
+    found = {b: {k: v for k, v in (label.get(b) or {}).items() if k == "size" or _LABEL_VALUE.search(str(v))}
+             for b in ("per_serving", "per_100g")}
+    # The prompt's template prints "calories": 0, so a 0 with nothing beside it is an echo, and a serving column can
+    # hold only its size or its energy: take the column with energy and another nutrient, else energy, else a nutrient.
+    energy = [b for b, s in found.items() if log_service._parse_num(s.get("calories")) > 0]
+    others = [b for b, s in found.items() if set(s) - {"size", "calories"}]
+    basis = next(iter([b for b in energy if b in others] + energy + others), None)
+    if not basis:   # never a made-up food with 0 kcal
+        raise Problem(422, "no_label_found", "No nutrition values found. Take a closer, sharper photo of the table.")
+    section = found[basis]
+    for k in section.keys() - {"size", "calories"}:   # without a unit: labels print sodium in mg, the rest in g
+        section[k] = _in_unit(section[k], *("mg", "mg") if k == "sodium" else ("g", "g"))
+    macros = _full_macros({basis: section, "_kcal": True}, 1)
+    absent = [k for k, src in _LABEL_KEYS.items() if src not in section]
+    if not macros["calories"] and 4 * macros["protein_g"] + 4 * macros["carbs_g"] + 9 * macros["fat_g"] >= 5:
+        absent = ["calories", *(k for k in absent if k != "calories")]   # those have energy: the 0 was not read
+    return {"basis": basis, "portion": (section.get("size") or ("100 g" if basis == "per_100g" else ""))[:40] or None,
+            "macros": {k: v for k, v in macros.items() if k not in absent or k in REQUIRED_MACROS},
+            "not_found": absent}   # what the photo did not show: a required macro is 0 here, not measured
 
 
 @router.get("/days")
@@ -1431,11 +1505,14 @@ def openapi_v1() -> dict:
     """The published contract: /v1 only (the app's own routes stay unlisted).
     backend/openapi-v1.json is this, written out; a test fails when they drift."""
     from fastapi.openapi.utils import get_openapi
-    return get_openapi(title="NutriScan API", version="1", routes=router.routes,
+    doc = get_openapi(title="NutriScan API", version="1", routes=router.routes,
                        description="Public API v1. Auth: `Authorization: Bearer nsk_live_...` (a personal access "
                                    "token) or an app login. Errors: RFC 9457 application/problem+json with "
                                    "`error_type`. Writes: `?preview=true` first, then the real write with an "
                                    "`Idempotency-Key` (POST) or `If-Match` (PATCH/DELETE).")
+    doc.setdefault("components", {})["securitySchemes"] = {"bearer": {"type": "http", "scheme": "bearer"}}
+    doc["security"] = [{"bearer": []}]
+    return doc
 
 
 # ---------------------------------------------------------------- token management (app login only)
@@ -1656,13 +1733,14 @@ MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")         # first = the 
 MCP_SERVER_INFO = {"name": "nutriscan", "title": "NutriScan", "version": "1", "icons": [
     {"src": "https://nutritional-tracker-delta.vercel.app/icon-512.png", "mimeType": "image/png", "sizes": ["512x512"]}]}
 MCP_ORIGINS = ("https://claude.ai", "https://claude.com")
-CONNECTOR_SCOPES = SCOPES   # PRD: one access level, every "Read + log" scope; named so it is never app-login by accident
+# PRD: one access level, every "Read + log" scope; named so it is never app-login by accident. No scanning: access key only.
+CONNECTOR_SCOPES = tuple(s for s in SCOPES if s != "labels:scan")
 TODAY_HINT = "YYYY-MM-DD. Leave out for today (Australia/Melbourne); never ask the user for the date."
 
 MCP_TOOL = {
     "name": "get_context", "title": "Read a day's food log",
     "description": "The user's NutriScan food log for one day: entries grouped by meal, the day's totals, goals and "
-                   "what is left, their meal templates and the foods they log most. Energy is kcal. Read-only. "
+                   "what is left, their meal templates, the foods they log most and that day's workouts. Energy is kcal. Read-only. "
                    "Call it first when the user talks about what they ate. Foods the user saved are in their "
                    "Library: search_library. Say the date in words (\"Thu 24 Sep\") "
                    "when you report a day. If more than one entry matches what the user means, list them and ask; "
@@ -1758,6 +1836,24 @@ STOP_ASKING_TOOL = {
                    "Library. It changes nothing else, and nothing can turn the setting back on from here.",
     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}}
+_DATE = {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$"}
+_WORKOUT_RULES = (" Weights are in the workout's unit; for a dumbbell exercise the weight is ONE dumbbell. Read-only: "
+                  "workouts are logged in openGym. Training never changes the food goals or what is left to eat.")
+GET_WORKOUTS_TOOL = {
+    "name": "get_workouts", "title": "Read workouts",
+    "description": "The user's finished gym workouts between two dates (at most 31 days), newest first: exercises, "
+                   "sets, records and note." + _WORKOUT_RULES,
+    "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
+        "from": {**_DATE, "description": "First day, YYYY-MM-DD. Leave out for the 7 days up to `to`."},
+        "to": {**_DATE, "description": TODAY_HINT}}},
+    "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}}
+EXERCISE_HISTORY_TOOL = {
+    "name": "get_exercise_history", "title": "Read one exercise over time",
+    "description": "The user's last 20 workouts that contain an exercise, newest first, with that exercise's sets. "
+                   "Search by part of the name (\"bench press\"); more than one exercise can match." + _WORKOUT_RULES,
+    "inputSchema": {"type": "object", "additionalProperties": False, "required": ["exercise"], "properties": {
+        "exercise": {"type": "string", "minLength": 2, "maxLength": 80}}},
+    "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}}
 CONFIRM_TOOL = {
     "name": "confirm_change", "title": "Save a previewed change",
     "description": "Save exactly the change a preview tool showed, using its confirm_code. Call this only after "
@@ -1765,7 +1861,8 @@ CONFIRM_TOOL = {
     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["code"],
                     "properties": {"code": {"type": "string", "minLength": 1, "maxLength": 64}}},
     "annotations": _annotations("confirm_change")}
-MCP_TOOLS = [MCP_TOOL, GET_TEMPLATE_TOOL, SEARCH_LIBRARY_TOOL, STOP_ASKING_TOOL,
+MCP_TOOLS = [MCP_TOOL, GET_TEMPLATE_TOOL, SEARCH_LIBRARY_TOOL, GET_WORKOUTS_TOOL, EXERCISE_HISTORY_TOOL,
+             STOP_ASKING_TOOL,
              *({"name": n, "title": t, "description": d + TOOL_RULES + (LIBRARY_RULE if n in SAVES_TO_LIBRARY else ""),
                 "inputSchema": _write_schema(mdl),
                 "annotations": _annotations(n)} for n, (mdl, t, d) in WRITE_TOOLS.items()),
@@ -1876,11 +1973,91 @@ def _confirm(request: Request, caller: Caller, client_id: str, code) -> str:
     return json.dumps({"saved": True, **jsonable_encoder(body)}, default=str)
 
 
+def _fit(body: dict, key: str) -> dict:
+    """Newest first: leave out the oldest workouts until the answer fits, and say so."""
+    body = {**body, key: list(body[key])}   # the list can be the cached one
+    while body[key] and len(json.dumps(body, default=str)) > RESPONSE_CAP:
+        body[key].pop()
+        body["shortened"] = "The oldest workouts are left out: the answer was too large. Ask for fewer days or a longer name."
+    return body
+
+
+def workouts_between(caller: Caller, start: date, end: date) -> list:
+    def build():
+        return [{"date": str(d), **w} for d, w in _rows(
+            caller, "SELECT date, data FROM workouts WHERE user_id = %s AND date BETWEEN %s AND %s "
+                    "ORDER BY date DESC, received_at DESC", [caller.user_id, start, end])]
+    return cached_read(caller, f"workouts:{start}:{end}", build)
+
+
+def exercise_history(caller: Caller, q: str) -> dict:
+    rows = _rows(caller, """SELECT date, data FROM workouts WHERE user_id = %s AND EXISTS (
+                                SELECT 1 FROM jsonb_array_elements(data->'exercises') e
+                                WHERE strpos(lower(e->>'name'), lower(%s)) > 0)
+                            ORDER BY date DESC, received_at DESC LIMIT 20""", [caller.user_id, q])
+    return {"exercise": q, "history": [
+        {"date": str(d), "unit": w["unit"],
+         "exercises": [e for e in w["exercises"] if q.lower() in e["name"].lower()]} for d, w in rows]}
+
+
+@mcp_router.post("/hooks/opengym")
+async def opengym_hook(request: Request):
+    raw = await request.body()   # the signature covers the exact bytes; capped at 64 KB upstream
+    return await run_in_threadpool(_opengym, request.headers.get("x-opengym-signature", ""), raw)
+
+
+def _opengym(signature: str, raw: bytes) -> dict:
+    """Store one finished workout for the owner. openGym retries a 5xx for about an hour and never a 4xx, so only
+    a failure that can heal answers 5xx. budget_gate is skipped on purpose: a paused month must not lose a workout."""
+    if not (m.OPENGYM_KEY and m.ADMIN_USER_ID):
+        raise m.HTTPException(status_code=404, detail={"error_type": "not_found", "message": "Not found"})
+    if not workouts.signature_ok(m.OPENGYM_KEY, signature, raw):
+        raise m.HTTPException(status_code=401, detail={"error_type": "unauthorized", "message": "Bad signature"})
+    user_id = m.ADMIN_USER_ID
+    m._account_gate(user_id, allow_client=True)
+    try:
+        event = json.loads(raw)
+        if event.get("test") or event.get("type") != "workout.finished":
+            return {"stored": False}
+        w = workouts.Workout.model_validate(event["data"]["workout"])
+    except (ValueError, RecursionError, KeyError, TypeError, AttributeError) as e:   # ValidationError is a ValueError
+        m.logger.warning(f"opengym payload refused: {type(e).__name__}")   # never the payload
+        raise m.HTTPException(status_code=422, detail={"error_type": "validation_error", "message": "Not a workout"})
+    with db(user_id) as cur:   # the first delivery wins: a retry or a replay changes nothing
+        # A deleted account has no rows left, and its marker goes after a week while openGym may still be sending.
+        # users alone is not enough: that row starts with the first label scan.
+        cur.execute("SELECT 1 WHERE EXISTS (SELECT 1 FROM users WHERE user_id = %s) OR EXISTS (SELECT 1 FROM user_goals "
+                    "WHERE user_id = %s) OR EXISTS (SELECT 1 FROM daily_log WHERE user_id = %s)", [user_id] * 3)
+        if not cur.fetchone():
+            raise m.HTTPException(status_code=401, detail={"error_type": "account_deleted", "message": "No such account."})
+        cur.execute("INSERT INTO workouts (user_id, workout_id, date, data) VALUES (%s, %s, %s, %s) "
+                    "ON CONFLICT (user_id, workout_id) DO NOTHING", [user_id, w.id, w.date, json.dumps(w.stored())])
+        stored = cur.rowcount == 1
+    invalidate(user_id)
+    return {"stored": stored}
+
+
 def _call_tool(request: Request, caller: Caller, client_id: str, name: str, args: dict) -> str:
     """The JSON text of one tool's result; raises Problem/HTTPException on failure."""
     if name == "get_context":
         take_request(caller, False)
-        body = context(date_=args.get("date") or melbourne_today().isoformat(), include="", caller=caller)
+        day = _day(args.get("date") or melbourne_today().isoformat(), "date")
+        food = context(date_=day.isoformat(), include="", caller=caller)
+        body = _fit({**food, "workouts": workouts_between(caller, day, day)}, "workouts")
+    elif name == "get_workouts":
+        take_request(caller, False)
+        end = _day(args.get("to") or melbourne_today().isoformat(), "to")
+        start = _day(args["from"], "from") if args.get("from") else end - timedelta(days=6)
+        if not 0 <= (end - start).days < MAX_RANGE_DAYS:
+            raise Problem(422, "validation_error", f"from, to: `from` first, at most {MAX_RANGE_DAYS} days.")
+        body = _fit({"from": start.isoformat(), "to": end.isoformat(),
+                     "workouts": workouts_between(caller, start, end)}, "workouts")
+    elif name == "get_exercise_history":
+        q = args.get("exercise")
+        if not isinstance(q, str) or not 2 <= len(q.strip()) <= 80:
+            raise Problem(422, "validation_error", "exercise: 2-80 characters.")
+        take_request(caller, False)
+        body = _fit(exercise_history(caller, q.strip()), "history")
     elif name == "get_template":
         tid = args.get("template_id")
         if not isinstance(tid, str) or not 1 <= len(tid) <= 64:

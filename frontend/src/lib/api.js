@@ -166,8 +166,7 @@ export async function runAnalysis({ optimizedFiles, setLoading, setLoadingMsg, s
     const authHeader = session?.access_token ? { "Authorization": `Bearer ${session.access_token}` } : {};
     const d = new Date();
     const clientDate = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
-    const scanId = crypto.randomUUID();
-    const extraHeaders = { "X-Client-Date": clientDate, "X-Scan-ID": scanId };
+    const extraHeaders = { "X-Client-Date": clientDate };
     const formData = new FormData();
     if (optimizedFiles.length === 1) {
       formData.append("file", optimizedFiles[0]);

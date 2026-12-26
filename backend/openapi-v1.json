@@ -866,6 +866,12 @@
     "title": "ValidationError",
     "type": "object"
    }
+  },
+  "securitySchemes": {
+   "bearer": {
+    "scheme": "bearer",
+    "type": "http"
+   }
   }
  },
  "info": {
@@ -1537,6 +1543,62 @@
     "summary": "Get Meal"
    }
   },
+  "/v1/scan-label": {
+   "post": {
+    "description": "Read a nutrition label from a photo (the request body, at most 5 MB). Needs an access key with the\nlabels:scan scope: an app login gets 401, a key without the scope 403. Shares the app's daily scan limit.\nStores nothing: log the food with POST /v1/entries.",
+    "operationId": "scan_label_v1_scan_label_post",
+    "parameters": [
+     {
+      "in": "header",
+      "name": "x-client-date",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "X-Client-Date"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "image/*": {
+       "schema": {
+        "format": "binary",
+        "type": "string"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Scan Label"
+   }
+  },
   "/v1/templates": {
    "post": {
     "operationId": "post_template_v1_templates_post",
@@ -1782,5 +1844,10 @@
     "summary": "Post Template Log"
    }
   }
- }
+ },
+ "security": [
+  {
+   "bearer": []
+  }
+ ]
 }
