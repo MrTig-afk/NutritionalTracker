@@ -80,6 +80,7 @@ DAILY_LIMIT    = 10
 
 # Admin alerts go to this user's PWA push subscriptions (see notify_admin()).
 ADMIN_USER_ID     = os.getenv("ADMIN_USER_ID", "")
+OPENGYM_KEY       = os.getenv("OPENGYM_WEBHOOK_SECRET", "")   # unset: /hooks/opengym answers 404
 VAPID_PUBLIC_KEY  = os.getenv("VAPID_PUBLIC_KEY", "")
 VAPID_CLAIM       = os.getenv("VAPID_CLAIM", "mailto:theimpracticalguy007@gmail.com")
 
@@ -451,7 +452,7 @@ def check_and_track(user_id: str, email: str, client_date: str = None, scan_id: 
         cur.execute("""
             INSERT INTO users (user_id, email, last_seen)
             VALUES (%s, %s, %s)
-            ON CONFLICT (user_id) DO UPDATE SET email = EXCLUDED.email, last_seen = EXCLUDED.last_seen
+            ON CONFLICT (user_id) DO UPDATE SET email = COALESCE(NULLIF(EXCLUDED.email, ''), users.email), last_seen = EXCLUDED.last_seen
             RETURNING (xmax = 0) AS inserted
         """, [user_id, email, datetime.now()])
         is_new_user = bool(cur.fetchone()[0])
@@ -1939,7 +1940,6 @@ async def analyze_label(
 
     user_id, email = get_user_info(authorization)
     _scan_burst_check(user_id, _client_ip(request))
-    image_id  = str(uuid.uuid4())
     if (file.size or 0) > MAX_UPLOAD_BYTES or len(raw_bytes := await file.read()) > MAX_UPLOAD_BYTES:
         if _spike("oversize", 10, 600):
             notify_admin("oversize", "Oversized uploads",
@@ -1948,9 +1948,16 @@ async def analyze_label(
             "error_type": "file_too_large", "retryable": False,
             "message": f"Image too large (max {MAX_UPLOAD_MB} MB).",
         })
+    return await scan_image(raw_bytes, user_id, email, x_client_date, x_scan_id)
 
+
+async def scan_image(raw_bytes: bytes, user_id: str, email: str, client_date: Optional[str] = None,
+                     scan_id: Optional[str] = None) -> dict:
+    """One label photo to label JSON, for the app (/analyze-label) and an API token (/v1/scan-label).
+    The caller has already checked the login, the burst limit and the size."""
+    image_id  = str(uuid.uuid4())
     processed_bytes = validate_and_decode_image(raw_bytes)   # 415/422 on anything that is not a clean image
-    check_and_track(user_id, email, client_date=x_client_date, scan_id=x_scan_id)   # a rejected upload uses no scan
+    check_and_track(user_id, email, client_date=client_date, scan_id=scan_id)   # a rejected upload uses no scan
     raw_url, processed_url = "", ""   # label photos are not stored (owner 2026-09-25)
 
     image_part = types.Part.from_bytes(data=processed_bytes, mime_type="image/jpeg")
@@ -2925,6 +2932,7 @@ async def set_notification_prefs(body: NotificationPrefs, authorization: Optiona
 
 
 _ACCOUNT_TABLES = [
+    "workouts",
     "connected_apps", "api_tokens", "api_token_usage", "api_idempotency", "api_audit",
     "push_subscriptions", "notification_prefs", "meal_template_items",
     "meal_templates", "folder_items", "folders", "daily_log", "user_goals",

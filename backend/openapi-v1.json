@@ -1537,6 +1537,23 @@
     "summary": "Get Meal"
    }
   },
+  "/v1/scan-label": {
+   "post": {
+    "description": "Read a nutrition label from a photo (the request body). Saves no food: log it with POST /v1/entries.",
+    "operationId": "scan_label_v1_scan_label_post",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "Scan Label"
+   }
+  },
   "/v1/templates": {
    "post": {
     "operationId": "post_template_v1_templates_post",
