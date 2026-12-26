@@ -1,3 +1,4 @@
+import hashlib
 import os
 import io
 import json
@@ -128,6 +129,22 @@ CHAT_MODERATION_ENABLED = os.getenv("CHAT_MODERATION_ENABLED", "0") == "1"
 # Prevents frontend retries from incrementing the scan counter multiple times.
 _scan_id_cache: dict = {}  # "{user_id}:{scan_id}" -> timestamp
 _SCAN_ID_TTL = 300  # 5 minutes
+
+def _forget_scan(user_id: str, scan_id: Optional[str]) -> None:
+    """A photo refused by the daily limit was never scanned, so sending it again is not a retry."""
+    _scan_id_cache.pop(f"{user_id}:{scan_id}", None)
+
+
+def _usage_day(client_date: Optional[str]) -> str:
+    """The user's own date for the daily scan count, but only if it can be today somewhere: any other date would
+    open a fresh allowance."""
+    today = date.today()
+    try:
+        d = date.fromisoformat(client_date or "")
+    except ValueError:
+        return today.isoformat()
+    return (d if abs((d - today).days) <= 1 else today).isoformat()
+
 
 def _is_duplicate_scan(user_id: str, scan_id: str) -> bool:
     if not scan_id:
@@ -443,7 +460,7 @@ def get_user_info(authorization: Optional[str] = None) -> tuple:
 
 def check_and_track(user_id: str, email: str, client_date: str = None, scan_id: str = None):
     """Upsert user email and enforce daily rate limit."""
-    today = client_date or date.today().isoformat()
+    today = _usage_day(client_date)
     duplicate = _is_duplicate_scan(user_id, scan_id)
     conn = None
     try:
@@ -462,8 +479,9 @@ def check_and_track(user_id: str, email: str, client_date: str = None, scan_id: 
         )
         row = cur.fetchone()
         if row:
-            if row[0] >= DAILY_LIMIT:
+            if row[0] >= DAILY_LIMIT and not duplicate:   # a retry was counted the first time
                 cur.close()
+                _forget_scan(user_id, scan_id)
                 notify_admin("scan_limit", "📊 Scan Limit Hit", f"User {user_id[:8]} hit the {DAILY_LIMIT}/day scan limit")
                 send_push_to_user(user_id, "📊 Scan Limit Reached", f"You've used all {DAILY_LIMIT} scans for today. Come back tomorrow!")
                 raise HTTPException(status_code=429, detail={
@@ -1008,6 +1026,7 @@ MAX_NUTRIENT_NUM = 100000   # largest number allowed inside a nutrient string (m
 MAX_FIELD_CHARS  = 60       # serving size, e.g. "1 cup (240 ml) prepared"
 MAX_NUTRIENT_CHARS = 20     # a nutrient is a number and a unit: "<0.5 g", "12.5 g (16% RI)"; a sentence is not
 _CALORIES_STR    = re.compile(r"\s*\d+(?:[.,]\d+)?\s*(?:kcal|kj|cal)?\s*", re.I)
+_DECIMAL_COMMA   = re.compile(r"\b(0(?=,\d)|\d+(?=,\d{1,2}(?!\d))),")   # "2,5" and "0,125", but not "1,200"
 _FIRST_NUM       = re.compile(r"\d+(?:[.,]\d+)?")
 
 
@@ -1044,6 +1063,8 @@ def validate_label_json(data) -> dict:
                 continue
             if isinstance(v, bool):
                 raise LabelRejected(f"{sec}.{k}: boolean")
+            if k != "size" and isinstance(v, str):
+                v = _DECIMAL_COMMA.sub(r"\1.", v)   # everything that reads these numbers later expects a point
             if k == "calories":
                 if isinstance(v, str):
                     if not _CALORIES_STR.fullmatch(v):
@@ -1901,7 +1922,7 @@ async def check_provider(request: Request, email: str = Query(...)):
 @app.get("/usage")
 async def get_usage(authorization: Optional[str] = Header(default=None), client_date: Optional[str] = None):
     user_id = get_user_id(authorization)
-    today   = client_date or date.today().isoformat()
+    today   = _usage_day(client_date)
     conn = None
     try:
         conn = get_db()
@@ -1930,7 +1951,6 @@ async def analyze_label(
     file: UploadFile = File(...),
     authorization: Optional[str] = Header(default=None),
     x_client_date: Optional[str] = Header(default=None),
-    x_scan_id: Optional[str] = Header(default=None),
 ):
     if not gemini_client:
         raise HTTPException(status_code=503, detail={
@@ -1948,16 +1968,17 @@ async def analyze_label(
             "error_type": "file_too_large", "retryable": False,
             "message": f"Image too large (max {MAX_UPLOAD_MB} MB).",
         })
-    return await scan_image(raw_bytes, user_id, email, x_client_date, x_scan_id)
+    return await scan_image(raw_bytes, user_id, email, x_client_date)
 
 
 async def scan_image(raw_bytes: bytes, user_id: str, email: str, client_date: Optional[str] = None,
-                     scan_id: Optional[str] = None) -> dict:
+                     keep: bool = True) -> dict:
     """One label photo to label JSON, for the app (/analyze-label) and an API token (/v1/scan-label).
-    The caller has already checked the login, the burst limit and the size."""
+    The caller has already checked the login, the burst limit and the size. keep=False stores no result."""
     image_id  = str(uuid.uuid4())
     processed_bytes = validate_and_decode_image(raw_bytes)   # 415/422 on anything that is not a clean image
-    check_and_track(user_id, email, client_date=client_date, scan_id=scan_id)   # a rejected upload uses no scan
+    # A rejected upload uses no scan. A retry is the same photo, never a client-made id: that let new photos through.
+    check_and_track(user_id, email, client_date=client_date, scan_id=hashlib.sha256(raw_bytes).hexdigest())
     raw_url, processed_url = "", ""   # label photos are not stored (owner 2026-09-25)
 
     image_part = types.Part.from_bytes(data=processed_bytes, mime_type="image/jpeg")
@@ -1981,6 +2002,8 @@ async def scan_image(raw_bytes: bytes, user_id: str, email: str, client_date: Op
     result["image_id"]      = image_id
     result["raw_url"]       = raw_url
     result["processed_url"] = processed_url
+    if not keep:
+        return result
 
     conn = None
     try:
@@ -2007,7 +2030,6 @@ async def analyze_labels(
     files: List[UploadFile] = File(...),
     authorization: Optional[str] = Header(default=None),
     x_client_date: Optional[str] = Header(default=None),
-    x_scan_id: Optional[str] = Header(default=None),
 ):
     if not gemini_client:
         raise HTTPException(status_code=503, detail={
@@ -2038,7 +2060,8 @@ async def analyze_labels(
             })
         processed_images.append(validate_and_decode_image(raw_bytes))  # every file is validated before anything is stored or sent
         image_ids.append(str(uuid.uuid4()))
-    check_and_track(user_id, email, client_date=x_client_date, scan_id=x_scan_id)   # only once every file passed
+    check_and_track(user_id, email, client_date=x_client_date,   # only once every file passed
+                    scan_id=hashlib.sha256(b"".join(processed_images)).hexdigest())
 
     contents = []
     for pb in processed_images:

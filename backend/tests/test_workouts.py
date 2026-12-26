@@ -43,6 +43,7 @@ def event(workout=PAYLOAD, **kw):
 class Hook(V1Case):
     def setUp(self):
         super().setUp()
+        self.conn.script.append(("SELECT 1 WHERE EXISTS", [(1,)]))
         for target, value in (("OPENGYM_KEY", KEY), ("ADMIN_USER_ID", "admin-1")):
             p = mock.patch.object(main, target, value)
             p.start()
@@ -116,10 +117,15 @@ class Hook(V1Case):
         data = json.loads(self.inserts()[0][1][3])
         self.assertEqual((data["note"], data["name"]), ("strong", "A \U0001f4aa"))
 
+    def test_a_deleted_account_gets_no_new_workouts(self):
+        self.conn.script[:] = [("SELECT 1 WHERE EXISTS", [])]
+        self.assertEqual(self.send(event()).status_code, 401)   # a 4xx: openGym does not try again
+        self.assertEqual(self.inserts(), [])
+
     def test_a_database_failure_asks_for_a_retry(self):
         def boom(sql, params):
             raise RuntimeError("neon is asleep")
-        self.conn.script = [("INSERT INTO workouts", boom)]
+        self.conn.script.insert(0, ("INSERT INTO workouts", boom))
         self.assertEqual(self.send(event()).status_code, 500)
 
     def test_a_paused_month_still_takes_the_workout(self):
@@ -142,6 +148,21 @@ class ClaudeReads(WithConnectorAuth, WithReadsFixture, V1Case):
         r = self.call_tool(args, name=name).json()["result"]
         self.assertFalse(r["isError"], r)
         return json.loads(r["content"][0]["text"])
+
+    def test_a_huge_workout_does_not_push_out_the_food_log(self):
+        self.conn.script[-1] = ("FROM workouts", [("2026-12-26", {**STORED, "note": "x" * api_v1.RESPONSE_CAP})])
+        body = self.body("get_context", {"date": "2026-12-26"})
+        self.assertEqual(body["workouts"], [])
+        self.assertIn("shortened", body)
+        self.assertIn("totals", body)
+
+    def test_a_long_history_keeps_the_newest_and_says_so(self):
+        big = {**STORED, "exercises": [{**STORED["exercises"][0], "name": f"barbell bench press {'x' * 4000}"}]}
+        self.conn.script[-1] = ("FROM workouts", [(f"2026-12-{26 - i}", big) for i in range(20)])
+        body = self.body("get_exercise_history", {"exercise": "bench"})
+        self.assertEqual(body["history"][0]["date"], "2026-12-26")
+        self.assertTrue(0 < len(body["history"]) < 20)
+        self.assertIn("shortened", body)
 
     def error(self, name, args):
         return self.call_tool(args, name=name).json()["result"]["isError"]
@@ -214,9 +235,66 @@ class ScanLabel(V1Case):
             p.start()
             self.addCleanup(p.stop)
 
-    def scan(self, body=None, ctype="image/jpeg", token=TOKEN):
+    def scan(self, body=None, ctype="image/jpeg", token=TOKEN, **headers):
         return self.client.post("/v1/scan-label", content=jpeg_bytes() if body is None else body,
-                                headers={"Authorization": f"Bearer {token}", "Content-Type": ctype})
+                                headers={"Authorization": f"Bearer {token}", "Content-Type": ctype, **headers})
+
+    def test_it_stores_no_result(self):
+        self.scan()
+        self.assertFalse([s for s, _ in self.conn.executed if "INSERT INTO image_records" in s])
+
+    def test_it_counts_on_the_callers_day_like_the_app(self):
+        day = (api_v1.melbourne_today() - api_v1.timedelta(days=1)).isoformat()
+        self.assertEqual(self.scan(**{"X-Client-Date": day}).status_code, 200)
+        self.assertIn(["user-1", day], [list(p) for s, p in self.conn.executed if "SELECT count FROM api_usage" in s])
+
+    def test_an_invented_date_opens_no_new_allowance(self):
+        today = main.date.today()
+        for sent, used in (("2020-01-01", today), ("soon", today), (None, today), (str(today - main.timedelta(days=1)), today - main.timedelta(days=1))):
+            self.assertEqual(main._usage_day(sent), used.isoformat(), sent)
+
+    def test_at_the_limit_a_retry_passes_and_a_new_photo_never_does(self):
+        self.scan()
+        i = next(i for i, (k, _) in enumerate(self.conn.script) if k == "SELECT count FROM api_usage")
+        self.conn.script[i] = ("SELECT count FROM api_usage", [(main.DAILY_LIMIT,)])
+        with mock.patch.object(main, "notify_admin"), mock.patch.object(main, "send_push_to_user"):
+            self.assertEqual(self.scan().status_code, 200)
+            for _ in range(2):   # refused once is not "seen": the second try is refused too
+                self.assertEqual(self.scan(jpeg_bytes(2, 2)).status_code, 429)
+
+    def test_milligrams_of_a_gram_nutrient_are_converted(self):
+        self.LABEL = {"per_serving": {"calories": 90, "protein": "500 mg", "fat": "<100mg", "carbohydrates": "12 g", "sodium": "105 mg"}}
+        got = self.scan().json()["macros"]
+        self.assertEqual((got["protein_g"], got["fat_g"], got["carbs_g"], got["sodium_mg"]), (0.5, 0.1, 12, 105))
+        for text, to, want in (("less than 100 mg", "g", 0.1), ("~500 mg", "g", 0.5), ("<0.05 mg", "g", 0.00005), ("12", "g", 12),
+                               ("9.3 grams", "g", 9.3), ("1,200 mg", "g", 1.2), ("400 milligrams", "mg", 400), ("0.2 g", "mg", 200)):
+            got = api_v1.log_service._parse_num(api_v1._in_unit(text, to, to))
+            self.assertAlmostEqual(got, want, msg=text)
+        self.assertEqual(api_v1._in_unit("nil", "g", "g"), "nil")
+
+    def test_a_decimal_comma_keeps_its_decimals(self):
+        self.LABEL = {"per_100g": {"calories": "99,5", "sodium": "0,2 g", "sugars": "2,5 g", "fat": "0,125 g", "protein": "1,200 mg"}}
+        got = self.scan().json()["macros"]
+        self.assertEqual((got["calories"], got["sodium_mg"], got["sugars_g"], got["fat_g"], got["protein_g"]),
+                         (99, 200, 2.5, 0.1, 1.2))   # energy is a whole number, as on every scan
+
+    def test_a_serving_column_with_only_energy_loses_to_the_full_table(self):
+        self.LABEL = {"per_serving": {"calories": 150}, "per_100g": {"calories": 500, "fat": "10 g", "protein": "5 g", "carbohydrates": "70 g"}}
+        got = self.scan().json()
+        self.assertEqual((got["basis"], got["macros"]["fat_g"]), ("per_100g", 10))
+        self.LABEL = {"per_serving": {"calories": 150}}
+        self.assertEqual(self.scan().json()["basis"], "per_serving")
+
+    def test_energy_that_was_not_read_is_named(self):
+        self.LABEL = {"per_serving": {"size": "30 g", "calories": 0, "fat": "10 g", "protein": "5 g"}}
+        self.assertIn("calories", self.scan().json()["not_found"])
+
+    def test_the_contract_names_the_photo_and_the_key(self):
+        doc = api_v1.openapi_v1()
+        op = doc["paths"]["/v1/scan-label"]["post"]
+        self.assertIn("image/*", op["requestBody"]["content"])
+        self.assertIn("labels:scan", op["description"])
+        self.assertEqual(doc["components"]["securitySchemes"]["bearer"]["scheme"], "bearer")
 
     def test_a_token_reads_a_label_and_the_numbers_fit_an_entry(self):
         r = self.scan()

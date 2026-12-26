@@ -271,7 +271,7 @@ export default function SettingsTab({ setEnergyUnit, onDeleted, pending, startAt
 
   const exportBody = (
     <div style={{ ...card, padding: "12px 16px", display: "flex", flexDirection: "column", gap: 10 }}>
-      <div style={{ fontSize: 12, color: "var(--muted)" }}>Download everything: food log, goals, meal templates and your Library.</div>
+      <div style={{ fontSize: 12, color: "var(--muted)" }}>Download everything: food log, goals, meal templates, your Library and workouts.</div>
       <div style={{ display: "flex", gap: 8 }}>
         {[["xlsx", "Excel (.xlsx)"], ["csv", "CSV (.zip)"]].map(([f, label], i) => (
           <button key={f} onClick={() => exportAs(f)} disabled={!!exporting}
